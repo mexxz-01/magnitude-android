@@ -2,6 +2,8 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <sys/statvfs.h>
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -173,69 +175,6 @@ MemInfo probeMemory() {
     return mem;
 }
 
-// Minimal Vulkan ABI definitions for runtime dlopen probing (no compile-time libvulkan dependency)
-struct VkApplicationInfo {
-    int32_t sType;
-    const void* pNext;
-    const char* pApplicationName;
-    uint32_t applicationVersion;
-    const char* pEngineName;
-    uint32_t engineVersion;
-    uint32_t apiVersion;
-};
-
-struct VkInstanceCreateInfo {
-    int32_t sType;
-    const void* pNext;
-    uint32_t flags;
-    const VkApplicationInfo* pApplicationInfo;
-    uint32_t enabledLayerCount;
-    const char* const* ppEnabledLayerNames;
-    uint32_t enabledExtensionCount;
-    const char* const* ppEnabledExtensionNames;
-};
-
-struct VkPhysicalDeviceLimits {
-    uint8_t raw[504];
-};
-
-struct VkPhysicalDeviceSparseProperties {
-    uint32_t residencyStandard2DBlockShape;
-    uint32_t residencyStandard2DMultisampleBlockShape;
-    uint32_t residencyStandard3DBlockShape;
-    uint32_t residencyAlignedMipSize;
-    uint32_t residencyNonResidentStrict;
-};
-
-struct VkPhysicalDeviceProperties {
-    uint32_t apiVersion;
-    uint32_t driverVersion;
-    uint32_t vendorID;
-    uint32_t deviceID;
-    uint32_t deviceType;
-    char deviceName[256];
-    uint8_t pipelineCacheUUID[16];
-    VkPhysicalDeviceLimits limits;
-    VkPhysicalDeviceSparseProperties sparseProperties;
-};
-
-struct VkMemoryType {
-    uint32_t propertyFlags;
-    uint32_t heapIndex;
-};
-
-struct VkMemoryHeap {
-    uint64_t size;
-    uint32_t flags;
-};
-
-struct VkPhysicalDeviceMemoryProperties {
-    uint32_t memoryTypeCount;
-    VkMemoryType memoryTypes[32];
-    uint32_t memoryHeapCount;
-    VkMemoryHeap memoryHeaps[16];
-};
-
 struct VulkanInfo {
     bool supported = false;
     std::string gpuName;
@@ -252,12 +191,6 @@ VulkanInfo probeVulkan() {
         return vk;
     }
 
-    using PFN_vkCreateInstance = int32_t (*)(const VkInstanceCreateInfo*, const void*, void**);
-    using PFN_vkDestroyInstance = void (*)(void*, const void*);
-    using PFN_vkEnumeratePhysicalDevices = int32_t (*)(void*, uint32_t*, void**);
-    using PFN_vkGetPhysicalDeviceProperties = void (*)(void*, VkPhysicalDeviceProperties*);
-    using PFN_vkGetPhysicalDeviceMemoryProperties = void (*)(void*, VkPhysicalDeviceMemoryProperties*);
-
     auto pCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(dlsym(lib, "vkCreateInstance"));
     auto pDestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(dlsym(lib, "vkDestroyInstance"));
     auto pEnumDevices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(dlsym(lib, "vkEnumeratePhysicalDevices"));
@@ -270,27 +203,27 @@ VulkanInfo probeVulkan() {
     }
 
     VkApplicationInfo appInfo{};
-    appInfo.sType = 0; // VK_STRUCTURE_TYPE_APPLICATION_INFO
+    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "Magnitude";
     appInfo.applicationVersion = 1;
     appInfo.pEngineName = "Magnitude";
     appInfo.engineVersion = 1;
-    appInfo.apiVersion = (1U << 22) | (1U << 12); // Vulkan 1.1
+    appInfo.apiVersion = VK_API_VERSION_1_1;
 
     VkInstanceCreateInfo createInfo{};
-    createInfo.sType = 1; // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
+    createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     createInfo.pApplicationInfo = &appInfo;
 
-    void* instance = nullptr;
-    if (pCreateInstance(&createInfo, nullptr, &instance) != 0 || !instance) {
+    VkInstance instance = VK_NULL_HANDLE;
+    if (pCreateInstance(&createInfo, nullptr, &instance) != VK_SUCCESS || instance == VK_NULL_HANDLE) {
         dlclose(lib);
         return vk;
     }
 
     uint32_t deviceCount = 0;
-    if (pEnumDevices(instance, &deviceCount, nullptr) == 0 && deviceCount > 0) {
-        std::vector<void*> devices(deviceCount);
-        if (pEnumDevices(instance, &deviceCount, devices.data()) == 0 && !devices.empty()) {
+    if (pEnumDevices(instance, &deviceCount, nullptr) == VK_SUCCESS && deviceCount > 0) {
+        std::vector<VkPhysicalDevice> devices(deviceCount);
+        if (pEnumDevices(instance, &deviceCount, devices.data()) == VK_SUCCESS && !devices.empty()) {
             VkPhysicalDeviceProperties props{};
             pGetProps(devices[0], &props);
 
@@ -301,21 +234,21 @@ VulkanInfo probeVulkan() {
             vk.gpuName = std::string(props.deviceName);
             vk.vendorId = props.vendorID;
 
-            uint32_t major = (props.apiVersion >> 22) & 0x7F;
-            uint32_t minor = (props.apiVersion >> 12) & 0x3FF;
-            uint32_t patch = props.apiVersion & 0xFFF;
+            uint32_t major = VK_VERSION_MAJOR(props.apiVersion);
+            uint32_t minor = VK_VERSION_MINOR(props.apiVersion);
+            uint32_t patch = VK_VERSION_PATCH(props.apiVersion);
             vk.apiVersion = std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
 
             switch (props.deviceType) {
-                case 1: vk.deviceType = "INTEGRATED_GPU"; break;
-                case 2: vk.deviceType = "DISCRETE_GPU"; break;
-                case 3: vk.deviceType = "VIRTUAL_GPU"; break;
-                case 4: vk.deviceType = "CPU"; break;
+                case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: vk.deviceType = "INTEGRATED_GPU"; break;
+                case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: vk.deviceType = "DISCRETE_GPU"; break;
+                case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: vk.deviceType = "VIRTUAL_GPU"; break;
+                case VK_PHYSICAL_DEVICE_TYPE_CPU: vk.deviceType = "CPU"; break;
                 default: vk.deviceType = "OTHER"; break;
             }
 
             uint64_t bestHeap = 0;
-            for (uint32_t i = 0; i < memProps.memoryHeapCount && i < 16; ++i) {
+            for (uint32_t i = 0; i < memProps.memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; ++i) {
                 if (memProps.memoryHeaps[i].size > bestHeap) {
                     bestHeap = memProps.memoryHeaps[i].size;
                 }

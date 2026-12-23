@@ -107,8 +107,8 @@ object ModelCatalog {
             sizeBytes = 4_680_000_000L,
             contextLength = 32768,
             isMoe = false,
-            hfRepo = "Qwen/Qwen2.5-7B-Instruct-GGUF",
-            ggufFilename = "qwen2.5-7b-instruct-q4_k_m.gguf",
+            hfRepo = "bartowski/Qwen2.5-7B-Instruct-GGUF",
+            ggufFilename = "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
             description = "Desktop-class 7B model; fits in 8-12GB phones or streams via Flash mmap."
         ),
         CatalogModel(

@@ -27,9 +27,34 @@ struct EngineInstance {
 };
 
 static std::once_flag g_backend_init_flag;
+static std::mutex g_error_mutex;
+static std::string g_last_error;
+
+void setLastError(const std::string& msg) {
+    std::lock_guard<std::mutex> lock(g_error_mutex);
+    g_last_error = msg;
+}
+
+std::string getLastErrorStr() {
+    std::lock_guard<std::mutex> lock(g_error_mutex);
+    return g_last_error;
+}
+
+void androidLlamaLog(enum ggml_log_level level, const char* text, void* /* user_data */) {
+    if (!text) return;
+    int prio = ANDROID_LOG_INFO;
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        prio = ANDROID_LOG_ERROR;
+        setLastError(text);
+    } else if (level == GGML_LOG_LEVEL_WARN) {
+        prio = ANDROID_LOG_WARN;
+    }
+    __android_log_print(prio, LOG_TAG, "%s", text);
+}
 
 void ensureBackendInitialized() {
     std::call_once(g_backend_init_flag, []() {
+        llama_log_set(androidLlamaLog, nullptr);
         llama_backend_init();
         LOGI("llama_backend_init completed");
     });
@@ -68,6 +93,13 @@ Java_dev_magnitude_android_nativebridge_NativeInference_initBackend(
     ensureBackendInitialized();
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_magnitude_android_nativebridge_NativeInference_getLastError(
+        JNIEnv* env,
+        jobject /* this */) {
+    return env->NewStringUTF(getLastErrorStr().c_str());
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_dev_magnitude_android_nativebridge_NativeInference_loadModel(
         JNIEnv* env,
@@ -79,9 +111,13 @@ Java_dev_magnitude_android_nativebridge_NativeInference_loadModel(
         jboolean useMmap,
         jboolean useMlock) {
     ensureBackendInitialized();
+    setLastError("");
 
     const char* cPath = env->GetStringUTFChars(path, nullptr);
-    if (!cPath) return 0;
+    if (!cPath) {
+        setLastError("Invalid model path string");
+        return 0;
+    }
 
     llama_model_params mparams = llama_model_default_params();
     if (useMmap == JNI_TRUE && useMlock == JNI_TRUE) {
@@ -103,18 +139,39 @@ Java_dev_magnitude_android_nativebridge_NativeInference_loadModel(
     env->ReleaseStringUTFChars(path, cPath);
 
     if (!model) {
-        LOGE("Failed to load GGUF model");
+        if (getLastErrorStr().empty()) {
+            setLastError("llama_model_load_from_file returned null (check GGUF format or free RAM)");
+        }
+        LOGE("Failed to load GGUF model: %s", getLastErrorStr().c_str());
         return 0;
     }
 
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = static_cast<uint32_t>(nCtx > 0 ? nCtx : 2048);
-    cparams.n_batch = static_cast<uint32_t>(nBatch > 0 ? nBatch : 256);
-    cparams.n_threads = nThreads > 0 ? nThreads : 4;
-    cparams.n_threads_batch = cparams.n_threads;
+    int targetCtx = nCtx > 0 ? nCtx : 2048;
+    int targetBatch = nBatch > 0 ? nBatch : 256;
+    llama_context* ctx = nullptr;
 
-    llama_context* ctx = llama_init_from_model(model, cparams);
+    // Auto-fallback context size if device RAM is tight
+    const int ctxCandidates[3] = { targetCtx, std::min(targetCtx, 1024), 512 };
+    for (int i = 0; i < 3; ++i) {
+        int tryCtx = ctxCandidates[i];
+        if (i > 0 && tryCtx == ctxCandidates[i - 1]) continue;
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = static_cast<uint32_t>(tryCtx);
+        cparams.n_batch = static_cast<uint32_t>(std::min(targetBatch, tryCtx));
+        cparams.n_threads = nThreads > 0 ? nThreads : 4;
+        cparams.n_threads_batch = cparams.n_threads;
+
+        ctx = llama_init_from_model(model, cparams);
+        if (ctx) {
+            LOGI("Created llama_context with n_ctx=%d", tryCtx);
+            break;
+        }
+    }
+
     if (!ctx) {
+        if (getLastErrorStr().empty()) {
+            setLastError("Failed to allocate KV cache context (insufficient RAM)");
+        }
         LOGE("Failed to create llama_context");
         llama_model_free(model);
         return 0;
@@ -124,7 +181,7 @@ Java_dev_magnitude_android_nativebridge_NativeInference_loadModel(
     inst->model = model;
     inst->ctx = ctx;
     inst->vocab = llama_model_get_vocab(model);
-    inst->n_threads = cparams.n_threads;
+    inst->n_threads = nThreads > 0 ? nThreads : 4;
 
     return reinterpret_cast<jlong>(inst);
 }
@@ -252,9 +309,9 @@ Java_dev_magnitude_android_nativebridge_NativeInference_generateStream(
     inst->cancel_requested.store(false);
 
     jclass cbClass = env->GetObjectClass(callback);
-    jmethodID onTokenMethod = env->GetMethodID(cbClass, "onToken", "(Ljava/lang/String;)Z");
+    jmethodID onTokenMethod = env->GetMethodID(cbClass, "onTokenBytes", "([B)Z");
     if (!onTokenMethod) {
-        return env->NewStringUTF("{\"error\":\"Missing onToken callback\"}");
+        return env->NewStringUTF("{\"error\":\"Missing onTokenBytes callback\"}");
     }
 
     const char* cPrompt = env->GetStringUTFChars(prompt, nullptr);
@@ -347,13 +404,11 @@ Java_dev_magnitude_android_nativebridge_NativeInference_generateStream(
         char piece[256];
         int n = llama_token_to_piece(inst->vocab, newToken, piece, sizeof(piece), 0, false);
         if (n > 0) {
-            pendingUtf8.append(piece, n);
-            // Only emit valid UTF-8 chunks to JNI NewStringUTF
-            jstring jTok = env->NewStringUTF(pendingUtf8.c_str());
-            if (jTok) {
-                jboolean keepGoing = env->CallBooleanMethod(callback, onTokenMethod, jTok);
-                env->DeleteLocalRef(jTok);
-                pendingUtf8.clear();
+            jbyteArray jBytes = env->NewByteArray(n);
+            if (jBytes) {
+                env->SetByteArrayRegion(jBytes, 0, n, reinterpret_cast<const jbyte*>(piece));
+                jboolean keepGoing = env->CallBooleanMethod(callback, onTokenMethod, jBytes);
+                env->DeleteLocalRef(jBytes);
                 if (keepGoing == JNI_FALSE) {
                     inst->cancel_requested.store(true);
                     break;

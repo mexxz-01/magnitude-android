@@ -83,6 +83,18 @@ fun ModelsScreen(
             }
         }
 
+        val engineErr = engineState as? EngineState.Error
+        if (engineErr != null) {
+            Card(colors = CardDefaults.cardColors(containerColor = MagnitudeRed.copy(alpha = 0.15f))) {
+                Text(
+                    text = engineErr.message,
+                    color = MagnitudeRed,
+                    modifier = Modifier.padding(12.dp),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+
         activeDownload?.let { dl ->
             Card(colors = CardDefaults.cardColors(containerColor = MagnitudeSurface)) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {

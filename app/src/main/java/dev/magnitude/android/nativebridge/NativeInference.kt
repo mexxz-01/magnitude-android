@@ -1,7 +1,7 @@
 package dev.magnitude.android.nativebridge
 
 interface TokenCallback {
-    fun onToken(token: String): Boolean
+    fun onTokenBytes(bytes: ByteArray): Boolean
 }
 
 object NativeInference {
@@ -10,6 +10,8 @@ object NativeInference {
     }
 
     external fun initBackend()
+
+    external fun getLastError(): String
 
     external fun loadModel(
         path: String,

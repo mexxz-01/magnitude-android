@@ -79,44 +79,56 @@ class InferenceEngineManager {
         nThreadsOverride: Int? = null
     ): Boolean = withContext(Dispatchers.IO) {
         opMutex.withLock {
-            unloadInternal()
-            _state.value = EngineState.Loading(file.name)
+            try {
+                unloadInternal()
+                _state.value = EngineState.Loading(file.name)
 
-            val nCtx = nCtxOverride ?: capability.recommendedContextLength
-            val nThreads = nThreadsOverride ?: capability.recommendedThreads
-            val nBatch = capability.recommendedBatchSize
+                val nCtx = nCtxOverride ?: capability.recommendedContextLength
+                val nThreads = nThreadsOverride ?: capability.recommendedThreads
+                val nBatch = capability.recommendedBatchSize
 
-            val handle = NativeInference.loadModel(
-                path = file.absolutePath,
-                nCtx = nCtx,
-                nBatch = nBatch,
-                nThreads = nThreads,
-                useMmap = true,
-                useMlock = false
-            )
+                val handle = NativeInference.loadModel(
+                    path = file.absolutePath,
+                    nCtx = nCtx,
+                    nBatch = nBatch,
+                    nThreads = nThreads,
+                    useMmap = true,
+                    useMlock = false
+                )
 
-            if (handle == 0L) {
+                if (handle == 0L) {
+                    activeModelName = null
+                    val nativeErr = runCatching { NativeInference.getLastError() }.getOrDefault("")
+                    val msg = if (nativeErr.isNotBlank()) {
+                        "Failed to load ${file.name}: $nativeErr"
+                    } else {
+                        "Failed to load ${file.name}"
+                    }
+                    _state.value = EngineState.Error(msg)
+                    return@withContext false
+                }
+
+                nativeHandle = handle
+                activeModelName = file.name
+                val rawInfo = NativeInference.getModelInfoJson(handle)
+                val info = runCatching {
+                    json.decodeFromString<LoadedModelInfo>(rawInfo)
+                }.getOrDefault(LoadedModelInfo())
+
+                _state.value = EngineState.Ready(
+                    modelName = file.name,
+                    modelPath = file.absolutePath,
+                    info = info,
+                    nCtx = nCtx,
+                    nThreads = nThreads,
+                    mmapEnabled = true
+                )
+                true
+            } catch (t: Throwable) {
                 activeModelName = null
-                _state.value = EngineState.Error("Failed to load ${file.name}")
-                return@withContext false
+                _state.value = EngineState.Error("Load error: ${t.message ?: t.javaClass.simpleName}")
+                false
             }
-
-            nativeHandle = handle
-            activeModelName = file.name
-            val rawInfo = NativeInference.getModelInfoJson(handle)
-            val info = runCatching {
-                json.decodeFromString<LoadedModelInfo>(rawInfo)
-            }.getOrDefault(LoadedModelInfo())
-
-            _state.value = EngineState.Ready(
-                modelName = file.name,
-                modelPath = file.absolutePath,
-                info = info,
-                nCtx = nCtx,
-                nThreads = nThreads,
-                mmapEnabled = true
-            )
-            true
         }
     }
 
@@ -171,7 +183,8 @@ class InferenceEngineManager {
                 temperature = temperature,
                 topP = topP,
                 callback = object : TokenCallback {
-                    override fun onToken(token: String): Boolean = onToken(token)
+                    override fun onTokenBytes(bytes: ByteArray): Boolean =
+                        onToken(String(bytes, Charsets.UTF_8))
                 }
             )
 
